@@ -1,0 +1,264 @@
+// Schema backend dat ve xe khach (mot nha xe).
+// LUU Y: mot so rang buoc KHONG bieu dien duoc trong Prisma (partial unique index, CHECK, trigger)
+// nam trong migration SQL tuy chinh: prisma/migrations/*_invariants/migration.sql
+
+generator client {
+  provider   = "prisma-client-js"
+  engineType = "client"
+}
+
+datasource db {
+  provider = "postgresql"
+  url      = env("DATABASE_URL")
+}
+
+enum Role {
+  CUSTOMER
+  ADMIN
+}
+
+enum UserStatus {
+  ACTIVE
+  LOCKED
+}
+
+enum BusType {
+  SEATER
+  SLEEPER
+  LIMOUSINE
+}
+
+enum TripStatus {
+  SCHEDULED
+  DEPARTED
+  COMPLETED
+  CANCELLED
+}
+
+enum SeatStatus {
+  AVAILABLE
+  HELD
+  BOOKED
+  BLOCKED
+}
+
+enum BookingStatus {
+  PENDING
+  CONFIRMED
+  CANCELLED
+  EXPIRED
+  COMPLETED
+}
+
+enum PaymentStatus {
+  PENDING
+  SUCCESS
+  FAILED
+  EXPIRED
+  REFUNDED
+}
+
+model User {
+  id           String     @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  email        String     @unique
+  passwordHash String
+  fullName     String
+  phone        String?
+  role         Role       @default(CUSTOMER)
+  status       UserStatus @default(ACTIVE)
+  createdAt    DateTime   @default(now())
+  updatedAt    DateTime   @updatedAt
+
+  refreshTokens       RefreshToken[]
+  bookings            Booking[]
+  cancellationRecords CancellationRecord[]
+}
+
+model RefreshToken {
+  id        String    @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  userId    String    @db.Uuid
+  // Chi luu hash cua token, khong luu token goc.
+  tokenHash String    @unique
+  expiresAt DateTime
+  revokedAt DateTime?
+  createdAt DateTime  @default(now())
+
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@index([userId])
+  @@index([expiresAt])
+}
+
+model Bus {
+  id          String   @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  plateNumber String   @unique
+  busType     BusType  @default(SEATER)
+  seatCount   Int
+  seatsPerRow Int      @default(4)
+  isActive    Boolean  @default(true)
+  createdAt   DateTime @default(now())
+  updatedAt   DateTime @updatedAt
+
+  trips Trip[]
+}
+
+model Route {
+  id              String   @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  originCity      String
+  destinationCity String
+  distanceKm      Int?
+  durationMinutes Int
+  isActive        Boolean  @default(true)
+  createdAt       DateTime @default(now())
+  updatedAt       DateTime @updatedAt
+
+  trips Trip[]
+
+  @@unique([originCity, destinationCity])
+}
+
+model Trip {
+  id            String     @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  routeId       String     @db.Uuid
+  busId         String     @db.Uuid
+  departureTime DateTime
+  arrivalTime   DateTime
+  price         Decimal    @db.Decimal(12, 2)
+  status        TripStatus @default(SCHEDULED)
+  createdAt     DateTime   @default(now())
+  updatedAt     DateTime   @updatedAt
+
+  route    Route     @relation(fields: [routeId], references: [id])
+  bus      Bus       @relation(fields: [busId], references: [id])
+  seats    Seat[]
+  bookings Booking[]
+
+  // Mot xe khong the xuat ben hai chuyen cung gio khoi hanh.
+  @@unique([busId, departureTime])
+  @@index([routeId, departureTime])
+  @@index([departureTime])
+}
+
+// Ghe THUOC TUNG CHUYEN (inventory), khong phai ghe toan cuc cua xe.
+model Seat {
+  id         String     @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  tripId     String     @db.Uuid
+  seatNumber String
+  status     SeatStatus @default(AVAILABLE)
+  heldUntil  DateTime?
+  createdAt  DateTime   @default(now())
+  updatedAt  DateTime   @updatedAt
+
+  trip         Trip          @relation(fields: [tripId], references: [id], onDelete: Cascade)
+  bookingSeats BookingSeat[]
+
+  @@unique([tripId, seatNumber])
+  @@index([tripId, status])
+  // Phuc vu quet ghe het han giu.
+  @@index([status, heldUntil])
+}
+
+model Booking {
+  id                         String        @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  bookingCode                String        @unique
+  userId                     String        @db.Uuid
+  tripId                     String        @db.Uuid
+  status                     BookingStatus @default(PENDING)
+  // Tong tien do SERVER tinh tu Trip.price * so ghe; khong tin client.
+  totalAmount                Decimal       @db.Decimal(12, 2)
+  holdExpiresAt              DateTime?
+  confirmedAt                DateTime?
+  // Chup lai chinh sach huy tai thoi diem dat -> doi chinh sach sau nay khong anh huong hoi to.
+  cancellationPolicySnapshot Json
+  createdAt                  DateTime      @default(now())
+  updatedAt                  DateTime      @updatedAt
+
+  user               User                @relation(fields: [userId], references: [id])
+  trip               Trip                @relation(fields: [tripId], references: [id])
+  seats              BookingSeat[]
+  payments           Payment[]
+  cancellationRecord CancellationRecord?
+
+  @@index([userId, createdAt])
+  @@index([tripId])
+  // Phuc vu quet booking PENDING het han.
+  @@index([status, holdExpiresAt])
+}
+
+model BookingSeat {
+  id             String    @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  bookingId      String    @db.Uuid
+  seatId         String    @db.Uuid
+  passengerName  String
+  passengerPhone String?
+  ticketCode     String    @unique
+  price          Decimal   @db.Decimal(12, 2)
+  // true = dang giu/da ban. Dat false khi booking bi huy/het han (giai phong ghe).
+  // Cot nay cho phep partial unique index tren seatId (xem migration invariants).
+  isActive       Boolean   @default(true)
+  releasedAt     DateTime?
+  createdAt      DateTime  @default(now())
+
+  booking Booking @relation(fields: [bookingId], references: [id], onDelete: Cascade)
+  seat    Seat    @relation(fields: [seatId], references: [id])
+
+  @@unique([bookingId, seatId])
+  @@index([seatId])
+}
+
+// Mot booking co the co nhieu lan thanh toan (thu lai khi that bai).
+model Payment {
+  id             String        @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  bookingId      String        @db.Uuid
+  amount         Decimal       @db.Decimal(12, 2)
+  status         PaymentStatus @default(PENDING)
+  // Luon la SIMULATED: khong co giao dich tien that.
+  method         String        @default("SIMULATED")
+  // Khoa idempotency do client gui; unique de gui lai khong tao thanh toan thu hai.
+  idempotencyKey String        @unique
+  failureReason  String?
+  paidAt         DateTime?
+  createdAt      DateTime      @default(now())
+  updatedAt      DateTime      @updatedAt
+
+  booking Booking @relation(fields: [bookingId], references: [id])
+
+  @@index([bookingId])
+}
+
+model CancellationPolicy {
+  id        String   @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  name      String
+  isActive  Boolean  @default(false)
+  createdAt DateTime @default(now())
+
+  tiers CancellationPolicyTier[]
+}
+
+// minHoursBefore: huy khi con >= so gio nay truoc gio khoi hanh thi hoan refundPercent %.
+model CancellationPolicyTier {
+  id             String @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  policyId       String @db.Uuid
+  minHoursBefore Int
+  refundPercent  Int
+
+  policy CancellationPolicy @relation(fields: [policyId], references: [id], onDelete: Cascade)
+
+  @@unique([policyId, minHoursBefore])
+}
+
+model CancellationRecord {
+  id            String        @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  bookingId     String        @unique @db.Uuid
+  cancelledById String        @db.Uuid
+  reason        String?
+  refundPercent Int
+  refundAmount  Decimal       @db.Decimal(12, 2)
+  refundStatus  PaymentStatus @default(PENDING)
+  // Chinh sach thuc su da ap dung luc huy (de doi chieu/kiem toan).
+  policyApplied Json
+  createdAt     DateTime      @default(now())
+
+  booking     Booking @relation(fields: [bookingId], references: [id])
+  cancelledBy User    @relation(fields: [cancelledById], references: [id])
+}
